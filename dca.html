@@ -132,8 +132,8 @@ tr:hover td{background:#1d2128}
     <div class="rtgrid">
       <div class="rtitem"><div class="nm" id="rtSpyName">标普500ETF 513500</div><div class="pr" id="rtSpyPrice">—</div><div class="cg" id="rtSpyChg">—</div></div>
       <div class="rtitem"><div class="nm" id="rtDivName">红利ETF 515180</div><div class="pr" id="rtDivPrice">—</div><div class="cg" id="rtDivChg">—</div></div>
-      <div class="rtitem port"><div class="nm">智能定投持仓估值</div><div class="pr" id="rtPortVal">—</div><div class="cg" id="rtPortChg">—</div></div>
-      <div class="rtitem plain"><div class="nm">普通定投持仓估值</div><div class="pr" id="rtPlainVal">—</div><div class="cg" id="rtPlainChg">—</div></div>
+      <div class="rtitem port"><div class="nm">智能定投 · 当日盈亏</div><div class="pr" id="rtPortVal">—</div><div class="cg" id="rtPortChg">—</div></div>
+      <div class="rtitem plain"><div class="nm">普通定投 · 当日盈亏</div><div class="pr" id="rtPlainVal">—</div><div class="cg" id="rtPlainChg">—</div></div>
     </div>
     <div class="rthint" id="rtHint">—</div>
   </div>
@@ -798,31 +798,38 @@ function renderRealtime(rt){
   if(spy){spyEl.textContent=f2(spy.chg);spyEl.className='cg '+cls(spy.chg);}
   if(div){divEl.textContent=f2(div.chg);divEl.className='cg '+cls(div.chg);}
 
-  const px=(q,f)=>(q&&Number.isFinite(q.price)&&q.price>0)?q.price:(q&&Number.isFinite(q.prev)&&q.prev>0?q.prev:null);
-  const pS=px(spy),pD=px(div);
-  const m=M;
-  // 智能/普通定投末日份额不同，各自估值；价格无效时回退昨收，杜绝 0
-  const val=(qa,qb,ca,cb)=>{
-    if(qa!=null&&qb!=null&&pS&&pD){
-      const v=qa*pS+qb*pD, base=qa*(ca||spy.prev)+qb*(cb||div.prev);
-      return {v,chg:base?v/base-1:0};
-    }
+  // 当日盈亏 = Σ份额×(现价−昨收价)。昨收必须用实时接口 f18(spy.prev/div.prev)，
+  // 不能用日线末收盘(m.last_spy_close)——盘外时后者=现价，会算出恒为 0（踩过这个坑）。
+  const curPx=q=>(q&&Number.isFinite(q.price)&&q.price>0)?q.price:(q&&Number.isFinite(q.prev)&&q.prev>0?q.prev:null);
+  const prevPx=q=>{
+    if(!q)return null;
+    if(Number.isFinite(q.prev)&&q.prev>0)return q.prev;
+    if(Number.isFinite(q.price)&&q.price>0&&Number.isFinite(q.chg)){const d=1+q.chg/100;return d>0?q.price/d:null;}
     return null;
   };
-  const sv=val(m.last_qa,m.last_qb,m.last_spy_close,m.last_div_close);
-  const pv=val(m.plain_qa,m.plain_qb,m.last_spy_close,m.last_div_close);
+  const signedMoney=x=>Math.abs(x)<0.5?'¥0':(x>0?'+¥':'−¥')+Math.abs(x).toLocaleString('zh-CN',{maximumFractionDigits:0});
+  const m=M, pS=curPx(spy), pD=curPx(div), yS=prevPx(spy), yD=prevPx(div);
+  // 智能与普通定投末日份额不同，各自算当日盈亏
+  const pnl=(qa,qb)=>{
+    if(qa==null||qb==null||!pS||!pD||!yS||!yD)return null;
+    const amt=qa*(pS-yS)+qb*(pD-yD), base=qa*yS+qb*yD;
+    return {amt,pct:base?amt/base:0,val:qa*pS+qb*pD};
+  };
+  const sv=pnl(m.last_qa,m.last_qb), pv=pnl(m.plain_qa,m.plain_qb);
   const pPlainVal=document.getElementById('rtPlainVal'),pPlainChg=document.getElementById('rtPlainChg');
   if(sv){
-    document.getElementById('rtPortVal').textContent=money(sv.v);
-    document.getElementById('rtPortChg').textContent=f2(sv.chg*100)+' 今日';
-    document.getElementById('rtPortChg').className='cg '+cls(sv.chg);
+    document.getElementById('rtPortVal').textContent=signedMoney(sv.amt);
+    document.getElementById('rtPortVal').className='pr '+cls(sv.amt);
+    document.getElementById('rtPortChg').textContent=f2(sv.pct*100);
+    document.getElementById('rtPortChg').className='cg '+cls(sv.pct);
   }
   if(pv){
-    pPlainVal.textContent=money(pv.v);
-    pPlainChg.textContent=f2(pv.chg*100)+' 今日';
-    pPlainChg.className='cg '+cls(pv.chg);
+    pPlainVal.textContent=signedMoney(pv.amt);
+    pPlainVal.className='pr '+cls(pv.amt);
+    pPlainChg.textContent=f2(pv.pct*100);
+    pPlainChg.className='cg '+cls(pv.pct);
   }
-  document.getElementById('rtHint').textContent=st.hint+' · 持仓估值按末日份额 × 实时价计算，仅供跟踪参考';
+  document.getElementById('rtHint').textContent=st.hint+' · 当日盈亏按份额×(最新价−昨收价)计算 · '+(sv?'智能定投当前估值 '+money(sv.val)+'，普通定投 '+money(pv.val):'持仓数据不足')+' · 仅供跟踪参考';
 }
 
 // ===== 数据刷新：拉最新日线，浏览器端重跑两套引擎 =====

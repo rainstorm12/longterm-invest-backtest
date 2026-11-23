@@ -138,7 +138,7 @@ tr:hover td{background:#1d2128}
     <div class="rtgrid">
       <div class="rtitem"><div class="nm" id="rtSpyName">标普500ETF 513500</div><div class="pr" id="rtSpyPrice">—</div><div class="cg" id="rtSpyChg">—</div></div>
       <div class="rtitem"><div class="nm" id="rtDivName">红利ETF 515180</div><div class="pr" id="rtDivPrice">—</div><div class="cg" id="rtDivChg">—</div></div>
-      <div class="rtitem port"><div class="nm">组合实时估值 · 总收益</div><div class="pr" id="rtPortVal">—</div><div class="cg" id="rtPortChg">—</div></div>
+      <div class="rtitem port"><div class="nm">组合当日盈亏</div><div class="pr" id="rtPortVal">—</div><div class="cg" id="rtPortChg">—</div></div>
     </div>
     <div class="rthint" id="rtHint">—</div>
   </div>
@@ -722,35 +722,49 @@ function renderRealtime(rt){
   if(spy){spyEl.textContent=f2(spy.chg);spyEl.className='cg '+cls(spy.chg);}
   if(div){divEl.textContent=f2(div.chg);divEl.className='cg '+cls(div.chg);}
 
-  // 组合实时估值：末日持仓份额 × 实时价 + 现金；实时价无效(0/缺失)时回退昨收，杜绝算出 0
-  let portVal, dayChg;
+  // 组合当日盈亏 = Σ份额×(现价−昨收价)。盘内=实时价对昨收；盘外=最新收盘对上一交易日收盘，两者都是「当日」。
+  // 关键：昨收必须用实时接口 f18(spy.prev)，不能用日线末收盘——盘外时后者等于现价，会算出恒为 0（踩过这个坑）。
   const m=M;
-  const px = (q, fallback) => (q && Number.isFinite(q.price) && q.price>0) ? q.price : (q && Number.isFinite(q.prev) && q.prev>0 ? q.prev : null);
-  const pSpy = px(spy), pDiv = px(div);
-  if(m.last_in_market && m.last_qa!=null && pSpy && pDiv){
-    portVal = m.last_qa*pSpy + m.last_qb*pDiv + m.last_cash;
-    const base = m.last_qa*(m.last_spy_close||spy.prev) + m.last_qb*(m.last_div_close||div.prev) + m.last_cash;
-    dayChg = base ? portVal/base-1 : 0;
-  }else if(m.last_in_market===false){
-    portVal = (m.last_cash!=null?m.last_cash:m.final);
-    dayChg = 0;
-  }else{
-    // 内嵌旧数据无持仓字段：按末日净值 + 当日加权涨跌近似
-    // 注意 chg 是「百分比数值」(-0.77 表示 -0.77%)，当比例用须 ÷100
-    const w=(spy&&div)?(spy.chg+div.chg)/2/100:0;
-    portVal=m.final*(1+w); dayChg=w;
+  const curPx = q => (q && Number.isFinite(q.price) && q.price>0) ? q.price : (q && Number.isFinite(q.prev) && q.prev>0 ? q.prev : null);
+  const prevPx = q => {
+    if(!q) return null;
+    if(Number.isFinite(q.prev) && q.prev>0) return q.prev;
+    // f18 缺失时按涨跌幅反推昨收：price/(1+chg/100)，chg 已是「百分比数值」
+    if(Number.isFinite(q.price) && q.price>0 && Number.isFinite(q.chg)){
+      const d=1+q.chg/100; return d>0 ? q.price/d : null;
+    }
+    return null;
+  };
+  const signedMoney = x => Math.abs(x)<0.5 ? '¥0' : (x>0?'+¥':'−¥')+Math.abs(x).toLocaleString('zh-CN',{maximumFractionDigits:0});
+
+  let portVal=null, pnlAmt=null, pnlPct=null;
+  if(m.last_in_market && m.last_qa!=null){
+    const ps=curPx(spy), pd=curPx(div), ys=prevPx(spy), yd=prevPx(div);
+    if(ps&&pd&&ys&&yd){
+      portVal = m.last_qa*ps + m.last_qb*pd + m.last_cash;
+      const baseVal = m.last_qa*ys + m.last_qb*yd + m.last_cash;
+      pnlAmt = portVal - baseVal;
+      pnlPct = baseVal ? pnlAmt/baseVal : 0;
+    }
   }
-  // 兜底：任何异常都退回末日净值，绝不让卡片显示 ¥0
-  if(!Number.isFinite(portVal) || portVal<=0){ portVal=m.final; dayChg=0; }
-  // 主数字显示「相对本金的总收益」——用户真正关心的赚了多少，而非当日 0.00%
-  const totalChg = portVal/m.init - 1;
-  document.getElementById('rtPortVal').textContent=money(portVal);
-  document.getElementById('rtPortVal').className='pr '+cls(portVal-m.init);
+  if(pnlAmt===null){
+    // 空仓：当日无盈亏；内嵌旧数据无持仓字段：用末日净值 + 当日加权涨跌近似（chg 是百分比数值，须÷100）
+    if(m.last_in_market===false){
+      portVal=(m.last_cash!=null?m.last_cash:m.final); pnlAmt=0; pnlPct=0;
+    }else{
+      const w=(spy&&div)?(spy.chg+div.chg)/2/100:0;
+      portVal=Number.isFinite(m.final)?m.final*(1+w):null; pnlAmt=0; pnlPct=0;
+    }
+  }
+  if(!Number.isFinite(portVal) || portVal<=0) portVal=m.final;
+  const totalChg = m.init ? portVal/m.init - 1 : 0;
+  document.getElementById('rtPortVal').textContent=signedMoney(pnlAmt);
+  document.getElementById('rtPortVal').className='pr '+cls(pnlAmt);
   const portChgEl=document.getElementById('rtPortChg');
-  portChgEl.textContent=f2(totalChg*100);
-  portChgEl.className='cg '+cls(totalChg);
+  portChgEl.textContent=f2(pnlPct*100);
+  portChgEl.className='cg '+cls(pnlPct);
   document.getElementById('rtHint').textContent=
-    st.label+' · 行情时间 '+st.quoteDate+' · '+st.hint+' · 涨跌幅为相对本金总收益，当日变动 '+f2(dayChg*100)+' · 估值按持仓份额×最新价计算，非交易价格';
+    st.label+' · 行情时间 '+st.quoteDate+' · '+st.hint+' · 当日盈亏按持仓份额×(最新价−昨收价)计算 · 当前估值 '+money(portVal)+' · 相对本金总收益 '+f2(totalChg*100);
 }
 
 // 首次渲染（用内嵌数据秒开）
