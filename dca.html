@@ -296,34 +296,54 @@ const ENGINE = (function () {
 
   // 腾讯源兜底：_var=变量名 返回「变量名={json}」赋值语句，脚本加载后从全局变量读数据
   // 数据结构 data[sym].qfqday = [[date,open,close,high,low,volume],...]
-  function fetchKlineTx(txSym, timeout) {
+  // 注意：腾讯单次请求区间不能太长（,,,3000 或跨多年会返回 param error），
+  // 必须按年分段拉取再合并——与 Python 端抓取脚本一致，否则 512890/515450 等会拉不到。
+  function fetchKlineTxSeg(txSym, year, timeout) {
     return new Promise((resolve, reject) => {
       const cb = "_txvar_" + Math.random().toString(36).slice(2, 10);
       const s = document.createElement("script");
       const url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=" + txSym +
-        ",day,,,3000,qfq&_var=" + cb;
+        ",day," + year + "-01-01," + year + "-12-31,640,qfq&_var=" + cb;
       let done = false;
       const finish = (ok, val) => {
         if (done) return; done = true;
         clearTimeout(timer); try { delete window[cb]; } catch (e) {} s.remove();
         ok ? resolve(val) : reject(val);
       };
-      const timer = setTimeout(() => finish(false, new Error("tx-timeout " + txSym)), timeout || 12000);
+      const timer = setTimeout(() => finish(false, new Error("tx-timeout " + txSym + " " + year)), timeout || 12000);
       s.onload = () => {
         try {
-          const d = window[cb];               // 腾讯把数据对象赋给这个全局变量
-          const node = d && d.data && d.data[txSym];
+          const d = window[cb];
+          const node = d && d.data && d.data[txSym];   // param error 时 data 是数组 → node 为空
           const kl = node && (node.qfqday || node.day);
-          if (!kl || !kl.length) return finish(false, new Error("tx-no-data " + txSym));
+          if (!kl || !kl.length) return finish(false, new Error("tx-no-data " + txSym + " " + year));
           const out = {};
           for (const row of kl) out[row[0]] = parseFloat(row[2]); // close 在索引2
-          finish(true, { name: node.name || txSym, series: out });
+          const qt = node.qt && node.qt[txSym];
+          finish(true, { name: qt && qt[1], series: out });
         } catch (e) { finish(false, e); }
       };
-      s.onerror = () => finish(false, new Error("tx-network " + txSym));
+      s.onerror = () => finish(false, new Error("tx-network " + txSym + " " + year));
       s.src = url;
       document.head.appendChild(s);
     });
+  }
+  async function fetchKlineTx(txSym, timeout) {
+    const y0 = new Date().getUTCFullYear();
+    const years = [];
+    for (let y = y0 - 8; y <= y0; y++) years.push(y);   // 近9年，覆盖 ETF 全部历史
+    const merged = {};
+    let name = null, got = 0;
+    for (const y of years) {
+      try {
+        const r = await fetchKlineTxSeg(txSym, y, timeout);
+        Object.assign(merged, r.series);
+        if (r.name) name = r.name;
+        got++;
+      } catch (e) { /* 某年失败（如上市前）跳过 */ }
+    }
+    if (!got || !Object.keys(merged).length) throw new Error("tx-no-data " + txSym);
+    return { name: name || txSym, series: merged };
   }
 
   // 关键数据：东财重试 -> 腾讯兜底，两条腿走路
@@ -1153,7 +1173,11 @@ async function refreshLive(){
     const existing=ENGINE.run(raw.SPY,DIV,raw.BENCHMARKS,raw.spyName,divName,code);
     const next=DCA.run(raw.SPY,DIV,existing.strategy,code);
     if(!next.dates.length) throw new Error('空数据');
-    next.pxAll=D.pxAll;   // 保留价格包（在线刷新后仍可切换标的）
+    // 保留并合并最新价到价格包：切换标的/实验室都用最新数据，且避免报"缺少价格数据"
+    const pxNew=Object.assign({},D.pxAll||{});
+    pxNew['513500']=raw.SPY;
+    if(raw.DIVS) for(const c in raw.DIVS) pxNew[c]=raw.DIVS[c];
+    next.pxAll=pxNew;
     D=next; M=D.meta; N=D.dates.length;
     if(!(cur in Object.fromEntries(D.PERIODS))) cur='成立以来';
     initStatic(); render();
